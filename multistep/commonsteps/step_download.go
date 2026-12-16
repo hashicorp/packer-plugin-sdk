@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -238,6 +239,94 @@ func (s *StepDownload) download(ctx context.Context, ui packersdk.Ui, source str
 		// could guess it only in cases it is
 		// necessary.
 	}
+	// go-getter decompresses archives through a temporary directory, so its
+	// "file already present with a valid checksum" check never sees the
+	// cached file and compressed sources would be downloaded on every run.
+	// For those sources, download the archive itself (extraction disabled)
+	// to <target>.<ext> next to the target, then decompress it ourselves.
+	getURL, dst := u, targetPath
+	archiveType, decompressor := findDecompressor(u)
+	if decompressor != nil {
+		noArchive := *u
+		q := noArchive.Query()
+		q.Set("archive", "false")
+		noArchive.RawQuery = q.Encode()
+		getURL, dst = &noArchive, targetPath+"."+archiveType
+		// Drop the cached archive, forcing a fresh download, when:
+		//   - there is no checksum: nothing can tell the archive is current
+		//     (e.g. a rolling "latest" URL), so keep the previous always-fresh
+		//     behaviour;
+		//   - the decompressed file is missing: deleting it has always forced
+		//     a fresh download (e.g. vsphere's local_cache_overwrite).
+		if _, err := os.Stat(targetPath); os.IsNotExist(err) || s.Checksum == "" || s.Checksum == "none" {
+			_ = os.Remove(dst)
+		}
+	}
+	// Whether an archive from a previous run is about to be reused, for the
+	// stale-archive retry below.
+	_, statErr := os.Stat(dst)
+	archiveCached := decompressor != nil && statErr == nil
+
+	ui.Say(fmt.Sprintf("Trying %s", u.String()))
+	// go-getter modifies the request it is given, so each attempt needs a new one.
+	newRequest := func() *getter.Request {
+		return &getter.Request{
+			Dst:              dst,
+			Src:              getterSource(getURL),
+			ProgressListener: ui,
+			Pwd:              wd,
+			GetMode:          getter.ModeFile,
+			Inplace:          true,
+		}
+	}
+
+	op, err := defaultGetterClient.Get(ctx, newRequest())
+	if _, ok := err.(*getter.ChecksumError); ok && archiveCached {
+		// A reused archive that fails the checksum is stale (e.g. a "latest"
+		// image changed upstream). go-getter resumes into the existing file
+		// instead of replacing it, so delete it and download once more.
+		ui.Say(fmt.Sprintf("Cached %s does not match the checksum, downloading it again", dst))
+		_ = os.Remove(dst)
+		op, err = defaultGetterClient.Get(ctx, newRequest())
+	}
+
+	switch err.(type) {
+	case nil: // success !
+		if decompressor == nil {
+			ui.Say(fmt.Sprintf("%s => %s", u.String(), op.Dst))
+			return op.Dst, nil
+		}
+		if err := decompress(ui, decompressor, op.Dst, targetPath); err != nil {
+			ui.Say(fmt.Sprintf("Decompression failed %s", err))
+			// Drop a bad cached archive so the next run downloads it again.
+			// op.Dst differs from dst for a local source used in place, which
+			// must never be deleted.
+			if op.Dst == dst {
+				_ = os.Remove(dst)
+			}
+			return "", err
+		}
+		ui.Say(fmt.Sprintf("%s => %s", u.String(), targetPath))
+		return targetPath, nil
+	case *getter.ChecksumError:
+		ui.Say(fmt.Sprintf("Checksum did not match, removing %s", dst))
+		if err := os.Remove(dst); err != nil {
+			ui.Error(fmt.Sprintf("Failed to remove cache file. Please remove manually: %s", dst))
+		}
+		return "", err
+	default:
+		ui.Say(fmt.Sprintf("Download failed %s", err))
+		// go-getter creates the destination before requesting the source, so
+		// a failed mirror would leave an empty archive behind.
+		if fi, statErr := os.Stat(dst); decompressor != nil && statErr == nil && fi.Size() == 0 {
+			_ = os.Remove(dst)
+		}
+		return "", err
+	}
+}
+
+// getterSource returns the source string to hand to go-getter for u.
+func getterSource(u *url.URL) string {
 	src := u.String()
 	if u.Scheme == "" || strings.ToLower(u.Scheme) == "file" {
 		// If a local filepath, then we need to pre-process to make sure the
@@ -257,31 +346,90 @@ func (s *StepDownload) download(ctx context.Context, ui packersdk.Ui, source str
 			src = u.String()
 		}
 	}
+	return src
+}
 
-	ui.Say(fmt.Sprintf("Trying %s", u.String()))
-	req := &getter.Request{
-		Dst:              targetPath,
-		Src:              src,
-		ProgressListener: ui,
-		Pwd:              wd,
-		GetMode:          getter.ModeFile,
-		Inplace:          true,
+// forcedGetterRegexp matches go-getter's forced getter syntax, e.g.
+// "s3::https://...".
+var forcedGetterRegexp = regexp.MustCompile(`^[A-Za-z0-9]+::(.+)$`)
+
+// findDecompressor mirrors go-getter's archive detection: an explicit
+// "archive" query parameter wins, otherwise the longest known extension
+// suffix of the URL path is used. The Decompressor is nil when go-getter
+// would not decompress the source.
+func findDecompressor(u *url.URL) (string, getter.Decompressor) {
+	if v := u.Query().Get("archive"); v != "" {
+		// Values like "false" map to no decompressor, as in go-getter.
+		return v, getter.Decompressors[v]
 	}
-
-	switch op, err := defaultGetterClient.Get(ctx, req); err.(type) {
-	case nil: // success !
-		ui.Say(fmt.Sprintf("%s => %s", u.String(), op.Dst))
-		return op.Dst, nil
-	case *getter.ChecksumError:
-		ui.Say(fmt.Sprintf("Checksum did not match, removing %s", targetPath))
-		if err := os.Remove(targetPath); err != nil {
-			ui.Error(fmt.Sprintf("Failed to remove cache file. Please remove manually: %s", targetPath))
+	path := u.Path
+	// A forced getter ("s3::https://...") parses as an opaque URL with an
+	// empty path, so take the path from the URL after "::".
+	if m := forcedGetterRegexp.FindStringSubmatch(u.String()); m != nil {
+		if inner, err := urlhelper.Parse(m[1]); err == nil {
+			path = inner.Path
 		}
-		return "", err
-	default:
-		ui.Say(fmt.Sprintf("Download failed %s", err))
-		return "", err
 	}
+	archiveType := ""
+	for k := range getter.Decompressors {
+		if strings.HasSuffix(path, "."+k) && len(k) > len(archiveType) {
+			archiveType = k
+		}
+	}
+	return archiveType, getter.Decompressors[archiveType]
+}
+
+// fileStamp identifies the current version of files by their size and
+// modification time.
+func fileStamp(paths ...string) (string, error) {
+	var b strings.Builder
+	for _, p := range paths {
+		fi, err := os.Stat(p)
+		if err != nil {
+			return "", err
+		}
+		fmt.Fprintf(&b, "%d %d\n", fi.Size(), fi.ModTime().UnixNano())
+	}
+	return b.String(), nil
+}
+
+// decompress extracts archive into target, unless the stamp file
+// (<target>.decompressed) shows target was already extracted from this exact
+// archive and neither has changed since. target is replaced atomically, so it
+// is never seen partially written.
+func decompress(ui packersdk.Ui, d getter.Decompressor, archive, target string) error {
+	stampPath := target + ".decompressed"
+	if stamp, err := fileStamp(archive, target); err == nil {
+		if prev, err := os.ReadFile(stampPath); err == nil && string(prev) == stamp {
+			ui.Say(fmt.Sprintf("Using previously decompressed %s", target))
+			return nil
+		}
+	}
+	// The old stamp is out of date; remove it so a failed or interrupted
+	// decompression leaves none behind.
+	_ = os.Remove(stampPath)
+
+	ui.Say(fmt.Sprintf("Decompressing %s => %s", archive, target))
+	// Decompress next to target, then rename over it: a rename in the same
+	// directory is atomic.
+	tmp := target + ".decompressing"
+	if err := d.Decompress(tmp, archive, false, 0); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("decompressing %s: %w", archive, err)
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	// Failing to record the stamp only costs a decompression next run.
+	stamp, err := fileStamp(archive, target)
+	if err == nil {
+		err = os.WriteFile(stampPath, []byte(stamp), 0644)
+	}
+	if err != nil {
+		log.Printf("not recording decompression of %s: %v", target, err)
+	}
+	return nil
 }
 
 func parseSourceURL(source string) (*url.URL, error) {
