@@ -23,7 +23,7 @@ require (
 	github.com/hashicorp/go-getter/v2 v2.2.6
 	github.com/hashicorp/go-multierror v1.1.1
 	github.com/hashicorp/go-version v1.6.0
-	github.com/hashicorp/hcl/v2 v2.25.0
+	github.com/hashicorp/hcl/v2 v2.26.0
 	github.com/hashicorp/vault/api v1.14.0
 	github.com/hashicorp/yamux v0.1.1
 	github.com/jehiah/go-strftime v0.0.0-20171201141054-1d33003b3869
