@@ -86,7 +86,12 @@ func (cfg Config) Run(ctx context.Context, fn func(context.Context) error) error
 		case <-startTimeout:
 			return err
 		default:
-			time.Sleep(retryDelay())
+		}
+
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(retryDelay()):
 		}
 	}
 }
