@@ -12,6 +12,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -175,10 +176,7 @@ func (state *scpUploadState) FileProtocol(in *bufio.Reader, out io.Writer) error
 		state.mtime = time.Time{}
 	}()
 
-	var mode os.FileMode
-	var size int64
-	var name string
-	_, err := fmt.Fscanf(in, "%04o %d %s\n", &mode, &size, &name)
+	mode, size, name, err := readSCPHeader(in)
 	if err != nil {
 		fmt.Fprint(out, scpEmptyError)
 		return fmt.Errorf("invalid file message: %v", err)
@@ -206,6 +204,32 @@ func (state *scpUploadState) FileProtocol(in *bufio.Reader, out io.Writer) error
 	return nil
 }
 
+// readSCPHeader reads the "<mode> <size> <name>\n" part of a C or D message.
+// The name is the rest of the line, so it may contain spaces.
+func readSCPHeader(in *bufio.Reader) (os.FileMode, int64, string, error) {
+	line, err := in.ReadString('\n')
+	if err != nil {
+		return 0, 0, "", err
+	}
+
+	fields := strings.SplitN(strings.TrimSuffix(line, "\n"), " ", 3)
+	if len(fields) != 3 || fields[2] == "" {
+		return 0, 0, "", fmt.Errorf("malformed header %q", line)
+	}
+
+	mode, err := strconv.ParseUint(fields[0], 8, 32)
+	if err != nil {
+		return 0, 0, "", err
+	}
+
+	size, err := strconv.ParseInt(fields[1], 10, 64)
+	if err != nil {
+		return 0, 0, "", err
+	}
+
+	return os.FileMode(mode), size, fields[2], nil
+}
+
 func (state *scpUploadState) TimeProtocol(in *bufio.Reader, out io.Writer) error {
 	var m, a int64
 	if _, err := fmt.Fscanf(in, "%d 0 %d 0\n", &m, &a); err != nil {
@@ -220,11 +244,8 @@ func (state *scpUploadState) TimeProtocol(in *bufio.Reader, out io.Writer) error
 }
 
 func (state *scpUploadState) DirProtocol(in *bufio.Reader, out io.Writer) error {
-	var mode os.FileMode
-	var length uint
-	var name string
-
-	if _, err := fmt.Fscanf(in, "%04o %d %s\n", &mode, &length, &name); err != nil {
+	mode, _, name, err := readSCPHeader(in)
+	if err != nil {
 		fmt.Fprint(out, scpEmptyError)
 		return fmt.Errorf("invalid directory message: %v", err)
 	}
