@@ -556,7 +556,7 @@ func (c *Config) prepareSSH(ctx *interpolate.Context) []error {
 			if c.SSHCertificateFile != "" {
 				certPath, err := pathing.ExpandUser(c.SSHCertificateFile)
 				if err != nil {
-					errs = append(errs, fmt.Errorf("invalid identity certificate: #{err}"))
+					errs = append(errs, fmt.Errorf("invalid identity certificate: %s", err))
 				}
 
 				if _, err := helperssh.FileSignerWithCert(path, certPath); err != nil {
@@ -588,7 +588,7 @@ func (c *Config) prepareSSH(ctx *interpolate.Context) []error {
 				if c.SSHBastionCertificateFile != "" {
 					certPath, err := pathing.ExpandUser(c.SSHBastionCertificateFile)
 					if err != nil {
-						errs = append(errs, fmt.Errorf("invalid identity certificate: #{err}"))
+						errs = append(errs, fmt.Errorf("invalid identity certificate: %s", err))
 					}
 					if _, err := helperssh.FileSignerWithCert(path, certPath); err != nil {
 						errs = append(errs, fmt.Errorf(
